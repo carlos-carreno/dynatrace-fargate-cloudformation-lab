@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Step 1 ECR repositories for the Dynatrace Fargate Observability Lab
+  (orders-api and inventory-service) with EmptyOnDelete for clean teardown.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Resources:
+  OrdersApiRepository:
+    Type: AWS::ECR::Repository
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores the Node.js orders-api container image for ECS Fargate.
+        must: Keep EmptyOnDelete true so teardown deletes all images without failing.
+    Properties:
+      RepositoryName: !Sub '${AWS::StackName}-orders-api'
+      EmptyOnDelete: true
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 3 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 3
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+  InventoryServiceRepository:
+    Type: AWS::ECR::Repository
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores the Python FastAPI inventory-service container image for ECS Fargate.
+        must: Keep EmptyOnDelete true so teardown deletes all images without failing.
+    Properties:
+      RepositoryName: !Sub '${AWS::StackName}-inventory-service'
+      EmptyOnDelete: true
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 3 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 3
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+Outputs:
+  OrdersApiRepositoryUri:
+    Description: URI of the orders-api ECR repository
+    Value: !GetAtt OrdersApiRepository.RepositoryUri
+  InventoryServiceRepositoryUri:
+    Description: URI of the inventory-service ECR repository
+    Value: !GetAtt InventoryServiceRepository.RepositoryUri

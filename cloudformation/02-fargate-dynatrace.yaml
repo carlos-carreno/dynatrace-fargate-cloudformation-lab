@@ -1,0 +1,636 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Step 2 ECS Fargate Lab with 2 microservices (orders-api and inventory-service),
+  Dynatrace OneAgent CodeModules init container, and FireLens Fluent Bit log
+  forwarding to Dynatrace. Uses public subnets without NAT Gateway to minimize cost.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  OrdersImageUri:
+    Type: String
+    Default: public.ecr.aws/docker/library/node:20-slim
+    Description: Container image URI for orders-api (defaults to public Node 20 image)
+  InventoryImageUri:
+    Type: String
+    Default: public.ecr.aws/docker/library/python:3.12-slim
+    Description: Container image URI for inventory-service (defaults to public Python 3.12 image)
+  DynatraceEnvironmentHost:
+    Type: String
+    Description: Dynatrace environment host without https:// (e.g., abc12345.live.dynatrace.com)
+  DynatraceTenantUUID:
+    Type: String
+    Description: Dynatrace Tenant UUID / Environment ID for DT_TENANT
+  DynatraceConnectionPoint:
+    Type: String
+    Description: Dynatrace connection point URL (e.g., https://abc12345.live.dynatrace.com:443)
+  DynatracePaasTokenParamName:
+    Type: String
+    Default: /dt-fargate-lab/paas-token
+    Description: SSM Parameter Store SecureString name holding the Dynatrace PaaS token (DT_TENANTTOKEN)
+  DynatraceLogTokenParamName:
+    Type: String
+    Default: /dt-fargate-lab/log-ingest-header
+    Description: SSM Parameter Store SecureString name holding 'Authorization Api-Token dt0c01...'
+  UseFargateSpot:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Use FARGATE_SPOT capacity provider to reduce lab compute cost by ~70%
+
+Conditions:
+  UseSpot: !Equals [!Ref UseFargateSpot, 'true']
+
+Resources:
+  LabVPC:
+    Type: AWS::EC2::VPC
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Isolated VPC for the Fargate observability lab with DNS enabled for Service Connect.
+        must: Keep EnableDnsSupport and EnableDnsHostnames true for ECS Service Connect resolution.
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows Fargate tasks in public subnets to pull images and send telemetry to Dynatrace without a paid NAT Gateway.
+        must: Attach to LabVPC.
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Connects LabVPC to the InternetGateway.
+        must: Be created before PublicRoute.
+    Properties:
+      VpcId: !Ref LabVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: First public subnet for Fargate tasks (AssignPublicIp ENABLED).
+        must: Reside in AZ 0 of the target region.
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-1'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Second public subnet for high-availability Fargate placement.
+        must: Reside in AZ 1 of the target region.
+    Properties:
+      VpcId: !Ref LabVPC
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-2'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Route table for public subnets.
+        must: Associate with both PublicSubnet1 and PublicSubnet2.
+    Properties:
+      VpcId: !Ref LabVPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Default internet route via IGW for ECR pulls, OneAgent download, and Dynatrace telemetry.
+        must: Depend on VPCGatewayAttachment.
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  Subnet1RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Associates PublicSubnet1 with PublicRouteTable.
+        must: Reference PublicSubnet1 and PublicRouteTable.
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  Subnet2RouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Associates PublicSubnet2 with PublicRouteTable.
+        must: Reference PublicSubnet2 and PublicRouteTable.
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  OrdersSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows HTTP traffic on port 8080 to orders-api for lab testing.
+        must: Allow egress to inventory-service and Dynatrace SaaS (443).
+    Properties:
+      GroupDescription: Allow inbound 80 to orders-api
+      VpcId: !Ref LabVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  InventorySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Restricts inventory-service port 8081 exclusively to orders-api.
+        must: Only accept traffic from OrdersSecurityGroup.
+    Properties:
+      GroupDescription: Allow inbound 8081 only from orders-api
+      VpcId: !Ref LabVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8081
+          ToPort: 8081
+          SourceSecurityGroupId: !Ref OrdersSecurityGroup
+
+  EcsTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows Fargate to pull images, write CloudWatch logs, and read Dynatrace tokens from SSM Parameter Store.
+        must: Scope ssm:GetParameters to /dt-fargate-lab/* parameters.
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ecs-exec-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadDynatraceSsmParameters
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameters
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatracePaasTokenParamName}'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatraceLogTokenParamName}'
+
+  EcsTaskRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runtime IAM role for the microservice containers.
+        must: Maintain least privilege (no extra permissions needed for this lab).
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ecs-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  InitOneAgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Captures initoneagent bootstrapper logs so you can inspect how OneAgent modules are unpacked.
+        must: Use 1-day retention to minimize CloudWatch Logs cost.
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}/init-oneagent'
+      RetentionInDays: 1
+
+  FireLensRouterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Captures Fluent Bit log-router startup and delivery status logs.
+        must: Use 1-day retention to minimize CloudWatch Logs cost.
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}/firelens-router'
+      RetentionInDays: 1
+
+  ServiceConnectNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enables ECS Service Connect DNS resolution between orders-api and inventory-service.
+        must: Match the namespace referenced in EcsCluster ServiceConnectDefaults.
+    Properties:
+      Name: !Sub '${AWS::StackName}.local'
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: ECS cluster running Fargate services with Service Connect enabled.
+        must: Enable FARGATE and FARGATE_SPOT capacity providers.
+    Properties:
+      ClusterName: !Sub '${AWS::StackName}-cluster'
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+
+  InventoryTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs inventory-service (Python) instrumented with OneAgent python codemodules and FireLens log forwarding.
+        must: Enforce initoneagent COMPLETE dependency before starting inventory-service.
+    Properties:
+      Family: !Sub '${AWS::StackName}-inventory-service'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt EcsTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      Volumes:
+        - Name: oneagent
+      ContainerDefinitions:
+        - Name: initoneagent
+          Image: public.ecr.aws/dynatrace/dynatrace-codemodules:1.345
+          User: '0'
+          Essential: false
+          Command:
+            - k8s-init
+            - --source=/opt/dynatrace/oneagent
+            - --target=/mnt/oneagent
+            - --technology=python
+          MountPoints:
+            - SourceVolume: oneagent
+              ContainerPath: /mnt/oneagent
+              ReadOnly: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref InitOneAgentLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inventory-init
+
+        - Name: log-router
+          Image: public.ecr.aws/aws-observability/aws-for-fluent-bit:stable
+          Essential: true
+          FirelensConfiguration:
+            Type: fluentbit
+            Options:
+              enable-ecs-log-metadata: 'true'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FireLensRouterLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inventory-firelens
+
+        - Name: inventory-service
+          Image: !Ref InventoryImageUri
+          Essential: true
+          EntryPoint:
+            - /bin/sh
+            - -c
+          Command:
+            - |
+              python3 -u -c '
+              import json, random, time
+              from datetime import datetime, timezone
+              from http.server import BaseHTTPRequestHandler, HTTPServer
+              from urllib.parse import urlparse, parse_qs
+
+              STOCK = {"laptop": 25, "monitor": 40, "keyboard": 100}
+
+              def log(level, msg, **extra):
+                  print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "level": level, "service": "inventory-service", "message": msg, **extra}), flush=True)
+
+              class Handler(BaseHTTPRequestHandler):
+                  def log_message(self, *args): pass
+                  def _send(self, code, body):
+                      self.send_response(code)
+                      self.send_header("Content-Type", "application/json")
+                      self.end_headers()
+                      self.wfile.write(json.dumps(body).encode())
+                  def do_GET(self):
+                      u = urlparse(self.path)
+                      q = parse_qs(u.query)
+                      if u.path == "/health":
+                          return self._send(200, {"status": "ok", "service": "inventory-service"})
+                      if u.path == "/inventory":
+                          log("INFO", "Listing inventory", items=len(STOCK))
+                          return self._send(200, {"stock": STOCK})
+                      if u.path == "/reserve":
+                          item = q.get("item", ["laptop"])[0]
+                          qty = int(q.get("qty", ["1"])[0])
+                          jitter_ms = random.randint(20, 120)
+                          time.sleep(jitter_ms / 1000.0)
+                          if item not in STOCK:
+                              log("WARN", "Item not found", item=item, qty=qty)
+                              return self._send(404, {"detail": f"Item {item} not found"})
+                          if STOCK[item] < qty:
+                              log("WARN", "Insufficient stock", item=item, requested=qty, available=STOCK[item])
+                              return self._send(409, {"detail": f"Insufficient stock for {item}"})
+                          STOCK[item] -= qty
+                          log("INFO", "Stock reserved", item=item, qty=qty, remaining=STOCK[item], jitterMs=jitter_ms)
+                          return self._send(200, {"item": item, "reserved": qty, "remaining": STOCK[item], "jitterMs": jitter_ms})
+                      self._send(404, {"detail": "Not found"})
+
+              log("INFO", "inventory-service listening on port 8081")
+              HTTPServer(("0.0.0.0", 8081), Handler).serve_forever()
+              '
+          PortMappings:
+            - Name: inventory-http
+              ContainerPort: 8081
+              Protocol: tcp
+              AppProtocol: http
+          DependsOn:
+            - ContainerName: initoneagent
+              Condition: COMPLETE
+            - ContainerName: log-router
+              Condition: START
+          MountPoints:
+            - SourceVolume: oneagent
+              ContainerPath: /mnt/oneagent
+              ReadOnly: true
+          Environment:
+            - Name: LD_PRELOAD
+              Value: /mnt/oneagent/agent/lib64/liboneagentproc.so
+            - Name: DT_LOGSTREAM
+              Value: stdout
+            - Name: DT_LOGLEVELCON
+              Value: INFO
+            - Name: DT_TENANT
+              Value: !Ref DynatraceTenantUUID
+            - Name: DT_CONNECTION_POINT
+              Value: !Ref DynatraceConnectionPoint
+          Secrets:
+            - Name: DT_TENANTTOKEN
+              ValueFrom: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatracePaasTokenParamName}'
+          LogConfiguration:
+            LogDriver: awsfirelens
+            Options:
+              Name: http
+              TLS: 'on'
+              Format: json
+              Host: !Ref DynatraceEnvironmentHost
+              Port: '443'
+              URI: /api/v2/logs/ingest?Content-Type=application/json
+              Allow_Duplicated_Headers: 'false'
+              Json_Date_Format: iso8601
+              Json_Date_Key: timestamp
+            SecretOptions:
+              - Name: Header
+                ValueFrom: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatraceLogTokenParamName}'
+
+  OrdersTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs orders-api (Node.js) instrumented with OneAgent nodejs codemodules and FireLens log forwarding.
+        must: Enforce initoneagent COMPLETE dependency before starting orders-api.
+    Properties:
+      Family: !Sub '${AWS::StackName}-orders-api'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt EcsTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      Volumes:
+        - Name: oneagent
+      ContainerDefinitions:
+        - Name: initoneagent
+          Image: public.ecr.aws/dynatrace/dynatrace-codemodules:1.345
+          User: '0'
+          Essential: false
+          Command:
+            - k8s-init
+            - --source=/opt/dynatrace/oneagent
+            - --target=/mnt/oneagent
+            - --technology=nodejs
+          MountPoints:
+            - SourceVolume: oneagent
+              ContainerPath: /mnt/oneagent
+              ReadOnly: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref InitOneAgentLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: orders-init
+
+        - Name: log-router
+          Image: public.ecr.aws/aws-observability/aws-for-fluent-bit:stable
+          Essential: true
+          FirelensConfiguration:
+            Type: fluentbit
+            Options:
+              enable-ecs-log-metadata: 'true'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FireLensRouterLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: orders-firelens
+
+        - Name: orders-api
+          Image: !Ref OrdersImageUri
+          Essential: true
+          EntryPoint:
+            - /bin/sh
+            - -c
+          Command:
+            - |
+              node -e '
+              const http = require("http");
+              const PORT = 80;
+              const INVENTORY_URL = process.env.INVENTORY_URL || "http://inventory-service:8081";
+              const log = (level, message, extra = {}) => console.log(JSON.stringify({ timestamp: new Date().toISOString(), level, service: "orders-api", message, ...extra }));
+              const server = http.createServer(async (req, res) => {
+                const url = new URL(req.url, `http://${req.headers.host}`);
+                const json = (code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+                if (url.pathname === "/health") return json(200, { status: "ok", service: "orders-api" });
+                if (url.pathname === "/orders") {
+                  const item = url.searchParams.get("item") || "laptop";
+                  const qty = Number(url.searchParams.get("qty") || 1);
+                  const orderId = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+                  log("INFO", "Processing order request", { orderId, item, qty, inventoryUrl: INVENTORY_URL });
+                  try {
+                    const r = await fetch(`${INVENTORY_URL}/reserve?item=${encodeURIComponent(item)}&qty=${qty}`);
+                    const body = await r.json();
+                    if (!r.ok) { log("WARN", "Inventory rejected", { orderId, status: r.status, body }); return json(r.status, { orderId, status: "rejected", inventory: body }); }
+                    log("INFO", "Order confirmed", { orderId, item, qty });
+                    return json(200, { orderId, status: "confirmed", item, qty, inventory: body });
+                  } catch (err) {
+                    log("ERROR", "Failed calling inventory-service", { orderId, error: err.message });
+                    return json(502, { orderId, status: "error", error: err.message });
+                  }
+                }
+                if (url.pathname === "/slow") {
+                  const delayMs = Number(url.searchParams.get("ms") || 1500);
+                  log("WARN", "Simulating high latency", { delayMs });
+                  await new Promise(r => setTimeout(r, delayMs));
+                  return json(200, { status: "slow-ok", delayMs });
+                }
+                if (url.pathname === "/error") {
+                  log("ERROR", "Simulated unhandled application error", { code: "ERR_LAB_500" });
+                  return json(500, { status: "error", message: "Simulated internal error for Davis AI" });
+                }
+                json(404, { detail: "Not found" });
+              });
+              server.listen(PORT, () => log("INFO", `orders-api listening on port ${PORT}`));
+              '
+          PortMappings:
+            - Name: orders-http
+              ContainerPort: 80
+              Protocol: tcp
+              AppProtocol: http
+          DependsOn:
+            - ContainerName: initoneagent
+              Condition: COMPLETE
+            - ContainerName: log-router
+              Condition: START
+          MountPoints:
+            - SourceVolume: oneagent
+              ContainerPath: /mnt/oneagent
+              ReadOnly: true
+          Environment:
+            - Name: INVENTORY_URL
+              Value: http://inventory-service:8081
+            - Name: LD_PRELOAD
+              Value: /mnt/oneagent/agent/lib64/liboneagentproc.so
+            - Name: DT_LOGSTREAM
+              Value: stdout
+            - Name: DT_LOGLEVELCON
+              Value: INFO
+            - Name: DT_TENANT
+              Value: !Ref DynatraceTenantUUID
+            - Name: DT_CONNECTION_POINT
+              Value: !Ref DynatraceConnectionPoint
+          Secrets:
+            - Name: DT_TENANTTOKEN
+              ValueFrom: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatracePaasTokenParamName}'
+          LogConfiguration:
+            LogDriver: awsfirelens
+            Options:
+              Name: http
+              TLS: 'on'
+              Format: json
+              Host: !Ref DynatraceEnvironmentHost
+              Port: '443'
+              URI: /api/v2/logs/ingest?Content-Type=application/json
+              Allow_Duplicated_Headers: 'false'
+              Json_Date_Format: iso8601
+              Json_Date_Key: timestamp
+            SecretOptions:
+              - Name: Header
+                ValueFrom: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DynatraceLogTokenParamName}'
+
+  InventoryService:
+    Type: AWS::ECS::Service
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs inventory-service Fargate task and registers 'inventory-service' in Service Connect.
+        must: Enable AssignPublicIp ENABLED since tasks run in public subnets without NAT Gateway.
+    Properties:
+      ServiceName: inventory-service
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref InventoryTaskDefinition
+      DesiredCount: 1
+      CapacityProviderStrategy:
+        - CapacityProvider: !If [UseSpot, FARGATE_SPOT, FARGATE]
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets:
+            - !Ref PublicSubnet1
+            - !Ref PublicSubnet2
+          SecurityGroups:
+            - !Ref InventorySecurityGroup
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+        Services:
+          - PortName: inventory-http
+            DiscoveryName: inventory-service
+            ClientAliases:
+              - Port: 8081
+                DnsName: inventory-service
+
+  OrdersService:
+    Type: AWS::ECS::Service
+    DependsOn: InventoryService
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs orders-api Fargate task and connects to inventory-service via Service Connect.
+        must: Enable AssignPublicIp ENABLED for public testing and outbound Dynatrace connectivity.
+    Properties:
+      ServiceName: orders-api
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref OrdersTaskDefinition
+      DesiredCount: 1
+      CapacityProviderStrategy:
+        - CapacityProvider: !If [UseSpot, FARGATE_SPOT, FARGATE]
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets:
+            - !Ref PublicSubnet1
+            - !Ref PublicSubnet2
+          SecurityGroups:
+            - !Ref OrdersSecurityGroup
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+
+Outputs:
+  ClusterName:
+    Description: ECS Cluster name
+    Value: !Ref EcsCluster
+  InitOneAgentLogGroupName:
+    Description: CloudWatch Log Group to inspect OneAgent module download/bootstrap
+    Value: !Ref InitOneAgentLogGroup
+  FireLensLogGroupName:
+    Description: CloudWatch Log Group to inspect Fluent Bit router status
+    Value: !Ref FireLensRouterLogGroup
